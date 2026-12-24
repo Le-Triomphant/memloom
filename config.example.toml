@@ -1,0 +1,95 @@
+# memloom configuration example
+# Copy to config.toml inside your MEMLOOM_HOME directory (default: ~/.memloom).
+
+[paths]
+vault_dir = "vault"
+cache_dir = "cache"
+models_dir = "models"
+logs_dir = "logs"
+
+[embedder.primary]
+# Any OpenAI-compatible /v1/embeddings provider.
+# Use provider = "dashscope" to automatically clamp batch size to <= 10.
+provider = "openai-compatible"
+api_base = "https://api.openai.com/v1"
+api_key_env = "MEMORY_API_KEY"
+model_id = "text-embedding-3-small"
+weight_rev = "default"
+instruction_ver = "v1"
+target_dim = 1536
+supports_mrl = true
+batch_size = 16
+timeout_s = 30.0
+max_retries = 3
+
+[embedder.offline_fallback]
+# Hard-locked to CPUExecutionProvider to avoid waking discrete GPUs.
+enabled = true
+provider = "CPUExecutionProvider"
+model_id = "BAAI/bge-small-zh-v1.5"
+model_dir = "bge-small-zh-v1.5"
+weight_rev = "default"
+dtype_or_quant = "onnx_int8"
+instruction_ver = "v1"
+target_dim = 512
+supports_mrl = false
+batch_size = 32
+
+[consolidator]
+# OpenAI-compatible chat endpoint for sleep consolidation.
+api_base = "https://api.openai.com/v1"
+api_key_env = "MEMORY_CONSOLIDATE_API_KEY"
+model_id = "gpt-4o-mini"
+timeout_s = 180.0
+max_retries = 1
+batch_limit = 8
+min_confidence_auto = 0.75
+
+[triggers]
+backlog_threshold = 20
+max_age_hours = 24.0
+idle_ac_minutes = 10.0
+tick_timeout_s = 180.0
+fallback_bulk_ac_only_threshold = 30
+retry_backoff_base_minutes = 30.0
+retry_backoff_max_minutes = 360.0
+max_consecutive_failures = 4
+
+[retrieval]
+default_top_k = 8
+default_token_budget = 2000
+rrf_k = 60
+max_chunks_per_item = 2
+candidate_limit = 40
+chunk_max_chars = 800
+chunk_overlap_chars = 120
+scope_boost = 1.25
+expired_penalty = 0.70
+
+[archival]
+min_age_days = 60.0
+max_hit_count = 0
+max_confidence = 0.80
+include_raw_episodic = true
+auto_in_tick = true
+
+[maintenance]
+enabled = true
+check_interval_days = 7.0
+vacuum_interval_days = 30.0
+git_gc_loose_objects_threshold = 300
+git_gc_loose_size_kib_threshold = 16384
+wal_checkpoint_min_mb = 8.0
+vacuum_min_freelist_ratio = 0.20
+vacuum_min_reclaimable_mb = 8.0
+vacuum_min_free_disk_ratio = 2.5
+vacuum_min_free_disk_mb = 128.0
+vacuum_require_ac = true
+git_gc_skip_on_battery = true
+busy_timeout_ms = 5000
+git_gc_timeout_s = 120
+
+[vault_git]
+auto_commit = true
+author_name = "memloom"
+author_email = "memloom@local"

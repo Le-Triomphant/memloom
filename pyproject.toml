@@ -1,0 +1,76 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memloom"
+version = "0.1.0"
+description = "Local-first cross-Agent shared memory hub with Markdown/JSONL SoT, SQLite FTS5 + sqlite-vec dual-table retrieval, privacy routing, and sleep consolidation."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Le-Triomphant" }]
+keywords = [
+    "mcp",
+    "ai-agents",
+    "memory",
+    "sqlite-vec",
+    "fts5",
+    "local-first",
+    "privacy",
+    "onnx",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.12"
+dependencies = [
+    "sqlite-vec>=0.1.6",
+    "jieba>=0.42.1",
+    "mcp>=1.6.0",
+    "openai>=1.65.0",
+    "pydantic>=2.10.0",
+    "python-dotenv>=1.0.1",
+    "PyYAML>=6.0.2",
+]
+
+[project.optional-dependencies]
+offline-cpu = [
+    "onnxruntime>=1.20.0",
+    "tokenizers>=0.21.0",
+    "numpy>=1.26.0",
+    "huggingface-hub>=0.27.0",
+]
+importers = [
+    "zstandard>=0.23.0",
+]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[project.scripts]
+memloom = "agent_memory.cli:main"
+agent-memory = "agent_memory.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/Le-Triomphant/memloom"
+Repository = "https://github.com/Le-Triomphant/memloom"
+Issues = "https://github.com/Le-Triomphant/memloom/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agent_memory = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

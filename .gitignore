@@ -1,0 +1,33 @@
+# Runtime & private data
+vault/
+cache/
+logs/
+models/
+scripts/run_tick_hidden.vbs
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Python / virtualenv / build artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# Test & coverage caches
+.pytest_cache/
+pytest-cache-files-*/
+.coverage
+htmlcov/
+
+# Local reports / scratch
+.local-reports/
+
+# OS metadata
+.DS_Store
+Thumbs.db
