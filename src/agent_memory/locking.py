@@ -66,7 +66,7 @@ def _try_os_lock(file_obj: object) -> None:
         return
     import fcntl
 
-    fcntl.lockf(file_obj.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0, os.SEEK_SET)
+    fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def _unlock_os(file_obj: object) -> None:
@@ -78,7 +78,7 @@ def _unlock_os(file_obj: object) -> None:
         return
     import fcntl
 
-    fcntl.lockf(file_obj.fileno(), fcntl.LOCK_UN, 1, 0, os.SEEK_SET)
+    fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
 
 
 def _is_lock_contention(exc: OSError) -> bool:
