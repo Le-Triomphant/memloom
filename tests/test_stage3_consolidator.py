@@ -254,3 +254,75 @@ def test_tick_fast_exit_and_single_instance_lock(tmp_path: Path) -> None:
     finally:
         release.set()
         t.join(timeout=5.0)
+
+
+def test_approve_procedural_merges_existing_without_orphan(tmp_path: Path) -> None:
+    from agent_memory.schema import ReviewQueueEntry
+    from agent_memory.vault_io import append_review_entry
+
+    cfg = _make_cfg(tmp_path)
+    svc = MemoryService(cfg)
+
+    first = svc.write_memory(
+        layer="procedural",
+        title="用户偏好",
+        content="1. 保持自然中文。\n2. 不随意唤醒独显。",
+        tags=["user-preference"],
+        topic_hint="user-preferences",
+        source_agent="user",
+        allow_embed_inline=False,
+    )
+    first_id = first["id"]
+
+    # Second write to same slug queues a review_queue entry instead of overwriting directly.
+    second = svc.write_memory(
+        layer="procedural",
+        title="补充沟通细则",
+        content="3. 解释机制时不要堆砌英文缩写。",
+        tags=["communication"],
+        topic_hint="user-preferences",
+        source_agent="user",
+        allow_embed_inline=False,
+    )
+    assert second["review_queued"] is True
+
+    apply_review_decision(cfg, svc.store, second["review_id"], "approve", decided_by="user")
+
+    # Verify merged file keeps original rule content AND adds new content, with NO orphan DB rows.
+    md_text = (cfg.paths.procedural_dir / "user-preferences.md").read_text(encoding="utf-8")
+    assert "不随意唤醒独显" in md_text
+    assert "不要堆砌英文缩写" in md_text
+
+    conn = svc.store.connect()
+    try:
+        rows = conn.execute("SELECT id, title FROM items WHERE layer = 'procedural'").fetchall()
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    assert rows[0]["id"] == first_id
+
+    # Explicit replace mode overwrites content while still keeping single DB row (no orphan).
+    rep_entry = ReviewQueueEntry(
+        action_type="update_procedural",
+        proposed={
+            "slug": "user-preferences",
+            "title": "重写后的偏好",
+            "content": "仅保留全新正文。",
+            "mode": "replace",
+        },
+        evidence_ids=[],
+        reason="explicit replace test",
+    )
+    append_review_entry(cfg, rep_entry)
+    apply_review_decision(cfg, svc.store, rep_entry.id, "approve", decided_by="user")
+    md_replaced = (cfg.paths.procedural_dir / "user-preferences.md").read_text(encoding="utf-8")
+    assert "仅保留全新正文" in md_replaced
+    assert "不随意唤醒独显" not in md_replaced
+
+    conn = svc.store.connect()
+    try:
+        rows2 = conn.execute("SELECT id, title FROM items WHERE layer = 'procedural'").fetchall()
+    finally:
+        conn.close()
+    assert len(rows2) == 1
+    assert rows2[0]["id"] == first_id

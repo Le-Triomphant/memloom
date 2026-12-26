@@ -29,6 +29,7 @@ from agent_memory.schema import (
     SemanticFact,
     SettlementRecord,
     TriggerReason,
+    compute_content_hash,
     make_id,
     normalize_scope,
     normalize_validity_timestamp,
@@ -1117,18 +1118,61 @@ def apply_review_decision(
                 prop_local_only = bool(prop.get("local_only", False))
                 prop_pinned = bool(prop.get("pinned", False))
                 prop_scope = normalize_scope(prop.get("scope", DEFAULT_SCOPE))
-                rule = ProceduralRule(
-                    slug=slug,
-                    title=title,
-                    content=content,
-                    tags=list(prop.get("tags") or []),
-                    source_ids=entry.evidence_ids,
-                    approved_by=decided_by,
-                    approved_review_id=review_id,
-                    local_only=prop_local_only,
-                    pinned=prop_pinned,
-                    scope=prop_scope,
-                )
+                prop_tags = list(prop.get("tags") or [])
+                update_mode = str(prop.get("mode") or "merge").strip().lower()
+
+                existing_rule: ProceduralRule | None = None
+                for prev_rule, _ in snap.procedural_rules.values():
+                    if prev_rule.slug == slug:
+                        existing_rule = prev_rule
+                        break
+
+                if existing_rule is not None:
+                    merged_tags = list(dict.fromkeys([*existing_rule.tags, *prop_tags]))
+                    merged_sources = list(dict.fromkeys([*existing_rule.source_ids, *entry.evidence_ids]))
+                    merged_local_only = existing_rule.local_only or prop_local_only
+                    merged_pinned = existing_rule.pinned or prop_pinned
+                    merged_scope = prop_scope if prop_scope != DEFAULT_SCOPE else existing_rule.scope
+                    if update_mode == "replace":
+                        final_title = title or existing_rule.title
+                        final_content = content or existing_rule.content
+                    else:
+                        final_title = existing_rule.title
+                        prev_body = existing_rule.content.strip()
+                        if not content or content in prev_body:
+                            final_content = prev_body
+                        elif title and title != existing_rule.title:
+                            final_content = f"{prev_body}\n\n## {title}\n\n{content}".strip()
+                        else:
+                            final_content = f"{prev_body}\n\n{content}".strip()
+                    rule = existing_rule.model_copy(
+                        update={
+                            "title": final_title,
+                            "content": final_content,
+                            "tags": merged_tags,
+                            "source_ids": merged_sources,
+                            "approved_by": decided_by,
+                            "approved_review_id": review_id,
+                            "updated_at": now,
+                            "content_hash": compute_content_hash(f"{final_title}\n{final_content}"),
+                            "local_only": merged_local_only,
+                            "pinned": merged_pinned,
+                            "scope": merged_scope,
+                        }
+                    )
+                else:
+                    rule = ProceduralRule(
+                        slug=slug,
+                        title=title,
+                        content=content,
+                        tags=prop_tags,
+                        source_ids=entry.evidence_ids,
+                        approved_by=decided_by,
+                        approved_review_id=review_id,
+                        local_only=prop_local_only,
+                        pinned=prop_pinned,
+                        scope=prop_scope,
+                    )
                 ref = write_procedural_rule(cfg, rule)
                 new_proc_rule = (rule, ref)
             elif entry.action_type in {"conflict_resolution", "merge_candidate"}:
