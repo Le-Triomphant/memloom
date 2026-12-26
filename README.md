@@ -11,7 +11,8 @@ It keeps durable human-readable records in a Markdown/JSONL `vault/` as the sing
 - **Dual Vector Spaces & Fingerprint Isolation**: Separates online primary embeddings from local CPU fallback embeddings via `EmbeddingFingerprint`, avoiding vector-space mixing when models change. Supports three-tier graceful degradation: `hybrid_primary -> hybrid_offline_fallback -> fts_fallback`.
 - **Hard `local_only` Privacy Routing**: Memories marked `local_only=True` and searches using `mode="local"` stay strictly on the local CPU fallback table and `FTS5`, never touching cloud embedding or consolidation APIs.
 - **Markdown/JSONL SoT & Rebuildable SQLite Index**: All authoritative records live in `vault/` (with optional Git auto-commits). `cache/memory.db` can be deleted and deterministically rebuilt with `memloom rebuild`.
-- **Ordered Cross-Process Locks & Safety Guardrails**: Four-level reentrant cross-process lock hierarchy (`tick -> maintenance -> vault -> db`, supporting Windows `msvcrt` and POSIX `fcntl`), secret scanning/redaction on write, explicit `untrusted_memory` vs `procedural_rule` trust labeling on retrieval, strict JSON Schema validation for sleep consolidation, and mandatory `review_queue` approval for high-risk mutations.
+- **Ordered Cross-Process Locks & Safety Guardrails**: Four-level reentrant cross-process lock hierarchy (`tick -> maintenance -> vault -> db`, supporting Windows `msvcrt` and POSIX `fcntl`), secret scanning/redaction on write, explicit `untrusted_memory` vs `procedural_rule` trust labeling on retrieval, strict JSON Schema validation for sleep consolidation, adaptive batch-size degradation with structured diagnostics on upstream HTTP 524/5xx timeouts or schema validation errors (while preserving zero-retry anti-double-billing protection on ambiguous timeouts), and mandatory `review_queue` approval for high-risk mutations.
+- **Local Loopback Web Console (`memloom web`)**: Zero-dependency Python standard-library Web UI sharing `agent_memory.config_wizard` for visual configuration (presets, write-only `.env` secrets, dry-run preview, connectivity probes), memory browsing (`hybrid` / `local` / `fts` with scope/archived/expired filters, `local_only` & `procedural_rule` badges, detail view, and `pin`/`unpin`/`archive`/`unarchive` actions), review queue approvals, and live `status`/`doctor`/circuit-breaker health diagnostics. Strictly enforces loopback-only binding, `Host`/`Origin` allowlisting, and per-session CSRF tokens.
 - **Schema Migrations**: Versioned database schema evolution with savepoint rollback and automatic compatibility checks via `memloom init` and `memloom doctor`.
 - **Cold-Zone Soft Archival & Low-Maintenance Operations**: Time/hit-based soft archival (`pin` / `unpin` / `archive` / `unarchive` / `archive-cold`), orphan vector-table garbage collection (`gc-vectors`), dead-letter requeuing (`requeue-dead-letters`), and power-aware maintenance (`maintain` with `git gc`, WAL checkpoint, and guarded `VACUUM`).
 - **Scope & Validity Filtering**: Optional workspace/project `scope` filtering with exact-match boosting and strict isolation (`--strict-scope`), plus temporal validity filtering (`--include-expired` / `--as-of`).
@@ -23,7 +24,7 @@ It keeps durable human-readable records in a Markdown/JSONL `vault/` as the sing
 
 ```mermaid
 flowchart LR
-    A["MCP Clients / CLI"] --> B["memloom (MCP stdio / CLI)"]
+    A["MCP Clients / CLI / Local Web UI"] --> B["memloom (MCP stdio / CLI / Loopback Web)"]
     B --> C["Security Guard (redact / block)"]
     C --> D["vault/ (Markdown + JSONL SoT)"]
     D --> E["SQLite Index (rebuildable)"]
@@ -73,7 +74,11 @@ The CLI installs both `memloom` and the backward-compatible alias `agent-memory`
      --dry-run
    ```
 
-   Leaving API keys empty is supported (writes queue cloud embeddings and search degrades cleanly to local CPU fallback or FTS5). You can also copy `config.example.toml` and `.env.example` manually if you prefer hand-editing. The underlying configuration engine (`agent_memory.config_wizard`) is decoupled from terminal I/O so future Web UI configuration panels can reuse the same presets, validation, lossless writes, and connectivity probes.
+   Leaving API keys empty is supported (writes queue cloud embeddings and search degrades cleanly to local CPU fallback or FTS5). You can also copy `config.example.toml` and `.env.example` manually, or manage configuration, memories, review proposals, and diagnostics visually in the local loopback Web console (which reuses the same `agent_memory.config_wizard` presets, validation, lossless writes, and connectivity probes):
+
+   ```bash
+   memloom web --host 127.0.0.1 --port 8765
+   ```
 
 2. Initialize the vault, local Git repo, and SQLite schema:
 
@@ -101,6 +106,7 @@ The CLI installs both `memloom` and the backward-compatible alias `agent-memory`
 | Command | Description |
 | --- | --- |
 | `memloom configure` (`setup`) | Interactive or `--non-interactive` wizard for endpoints & API keys (`--show`, `--dry-run`, `--test`, `--json`) |
+| `memloom web` | Launch the local loopback Web console (`--host 127.0.0.1`, `--port 8765`, `--no-browser`) for configuration, memory browsing, approvals, and health diagnostics |
 | `memloom init` | Initialize `vault/` directories, local Git repo, and SQLite schema |
 | `memloom write` | Write a memory entry (`--layer`, `--title`, `--tags`, `--local-only`, `--pinned`, `--scope`, `--no-embed`) |
 | `memloom search` | Search memories (`--mode hybrid\|local\|fts`, `--top-k`, `--budget`, `--scope`, `--strict-scope`, `--include-archived`, `--include-expired`, `--as-of`) |

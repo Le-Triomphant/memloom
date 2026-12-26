@@ -43,6 +43,9 @@ model_id = "gpt-4o-mini"
 timeout_s = 180.0
 max_retries = 1
 batch_limit = 8
+min_batch_limit = 1
+adaptive_batch_shrink = true
+batch_shrink_factor = 0.5
 min_confidence_auto = 0.75
 
 [triggers]
@@ -54,6 +57,7 @@ fallback_bulk_ac_only_threshold = 30
 retry_backoff_base_minutes = 30.0
 retry_backoff_max_minutes = 360.0
 max_consecutive_failures = 4
+circuit_half_open_after_minutes = 0.0
 
 [retrieval]
 default_top_k = 8

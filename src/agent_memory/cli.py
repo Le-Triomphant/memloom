@@ -41,7 +41,8 @@ from agent_memory.locking import acquire_vault_lock
 from agent_memory.mcp_server import get_mcp_tools_schema_summary
 from agent_memory.schema import normalize_scope, normalize_validity_timestamp
 from agent_memory.service import DEFAULT_MAX_EMBED_ATTEMPTS, MemoryService
-from agent_memory.tick import run_tick
+from agent_memory.tick import get_tick_state_summary, run_tick
+from agent_memory.web_server import serve_web_console, validate_loopback_host
 
 
 def _print_json(data: object) -> None:
@@ -1054,6 +1055,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip cold-zone archival for this run",
     )
 
+    p_web = sub.add_parser(
+        "web",
+        help="Start the local loopback Web console for configuration, memory browsing, reviews, and health",
+    )
+    p_web.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Loopback bind host (default: 127.0.0.1; non-loopback hosts are rejected)",
+    )
+    p_web.add_argument(
+        "--port",
+        type=_non_negative_int,
+        default=8765,
+        help="Local TCP port (default: 8765; 0 for ephemeral port)",
+    )
+    p_web.add_argument(
+        "--no-browser",
+        action="store_true",
+        help="Do not automatically open the system web browser on startup",
+    )
+
     return parser
 
 
@@ -1067,6 +1089,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command in {"configure", "setup"}:
         return _run_configure_command(args)
+
+    if args.command == "web":
+        try:
+            validate_loopback_host(args.host)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.port > 65535:
+            print("Error: --port must be in 0..65535", file=sys.stderr)
+            return 2
+        return serve_web_console(
+            args.root,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_browser,
+        )
 
     cfg = load_config(args.root)
 
@@ -1088,6 +1126,7 @@ def main(argv: list[str] | None = None) -> int:
             loose_objects_warn_threshold=args.loose_objects_warn,
             wal_warn_mb=args.wal_warn_mb,
             mcp_schema_summary=mcp_schema_summary,
+            tick_state_summary=get_tick_state_summary(cfg),
         )
         _print_json(report)
         if not report["ok"] or (args.strict and bool(report["warnings"])):

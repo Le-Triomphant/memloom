@@ -155,6 +155,7 @@ LAYERS: dict[str, list[str]] = {
     # L4: Entrypoints & host adapters (composition roots)
     "agent_memory.tick": [
         "agent_memory.config",
+        "agent_memory.consolidator",
         "agent_memory.locking",
         "agent_memory.power",
         "agent_memory.schema",
@@ -166,6 +167,17 @@ LAYERS: dict[str, list[str]] = {
         "agent_memory.service",
         "agent_memory.tick",
     ],
+    "agent_memory.web_ui": [],
+    "agent_memory.web_server": [
+        "agent_memory.config",
+        "agent_memory.config_wizard",
+        "agent_memory.mcp_server",
+        "agent_memory.schema",
+        "agent_memory.security",
+        "agent_memory.service",
+        "agent_memory.tick",
+        "agent_memory.web_ui",
+    ],
     "agent_memory.cli": [
         "agent_memory.config",
         "agent_memory.config_wizard",
@@ -176,6 +188,7 @@ LAYERS: dict[str, list[str]] = {
         "agent_memory.schema",
         "agent_memory.service",
         "agent_memory.tick",
+        "agent_memory.web_server",
     ],
 }
 

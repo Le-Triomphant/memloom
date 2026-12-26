@@ -456,6 +456,7 @@ class MemoryService:
         loose_objects_warn_threshold: int = 500,
         wal_warn_mb: float = 32.0,
         mcp_schema_summary: dict[str, Any] | None = None,
+        tick_state_summary: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Run comprehensive read-only health diagnostics across SQLite, locks, git vault, and MCP schema."""
         store_health = self.store.inspect_health(max_attempts=max_attempts)
@@ -553,6 +554,23 @@ class MemoryService:
                 f"MCP tool schema inspection failed: {mcp_schema_summary.get('error', 'unknown error')}"
             )
 
+        if tick_state_summary is not None:
+            if tick_state_summary.get("circuit_open"):
+                kind = tick_state_summary.get("last_failure_kind") or "unknown"
+                warnings.append(
+                    "Background consolidation circuit breaker is OPEN "
+                    f"(consecutive_failures={tick_state_summary.get('consecutive_failures', 0)}, "
+                    f"last_failure_kind={kind}); inspect logs and run `memloom tick --force` to recover."
+                )
+            elif int(tick_state_summary.get("consecutive_failures", 0)) > 0:
+                kind = tick_state_summary.get("last_failure_kind") or "unknown"
+                warnings.append(
+                    "Background consolidation recorded recent failures "
+                    f"(consecutive_failures={tick_state_summary.get('consecutive_failures', 0)}, "
+                    f"last_failure_kind={kind}, "
+                    f"effective_batch_limit={tick_state_summary.get('effective_batch_limit')})."
+                )
+
         checks: dict[str, Any] = {
             "sqlite_quick_check": store_health["sqlite_quick_check"],
             "db_schema": store_health["db_schema"],
@@ -565,6 +583,8 @@ class MemoryService:
         }
         if mcp_schema_summary is not None:
             checks["mcp_schema"] = mcp_schema_summary
+        if tick_state_summary is not None:
+            checks["tick_consolidator"] = tick_state_summary
 
         status = "error" if errors else ("warn" if warnings else "healthy")
         return {

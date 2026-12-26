@@ -99,6 +99,9 @@ class ConsolidateConfig:
     timeout_s: float = 180.0
     max_retries: int = 1
     batch_limit: int = 8
+    min_batch_limit: int = 1
+    adaptive_batch_shrink: bool = True
+    batch_shrink_factor: float = 0.5
     min_confidence_auto: float = 0.75
 
     def get_api_key(self) -> str:
@@ -115,6 +118,7 @@ class TriggerConfig:
     retry_backoff_base_minutes: float = 30.0
     retry_backoff_max_minutes: float = 360.0
     max_consecutive_failures: int = 4
+    circuit_half_open_after_minutes: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -259,8 +263,20 @@ def load_config(
     if os.environ.get("MEMORY_CONSOLIDATE_MODEL"):
         cons_raw["model_id"] = os.environ["MEMORY_CONSOLIDATE_MODEL"].strip()
     consolidator = ConsolidateConfig(**cons_raw)
+    if consolidator.timeout_s <= 0:
+        raise ValueError("consolidator.timeout_s must be > 0")
+    if consolidator.max_retries < 0:
+        raise ValueError("consolidator.max_retries must be >= 0")
+    if consolidator.batch_limit < 1:
+        raise ValueError("consolidator.batch_limit must be >= 1")
+    if consolidator.min_batch_limit < 1 or consolidator.min_batch_limit > consolidator.batch_limit:
+        raise ValueError("consolidator.min_batch_limit must be in [1, consolidator.batch_limit]")
+    if not (0.0 < consolidator.batch_shrink_factor < 1.0):
+        raise ValueError("consolidator.batch_shrink_factor must be in (0.0, 1.0)")
 
     triggers = TriggerConfig(**raw.get("triggers", {}))
+    if triggers.circuit_half_open_after_minutes < 0:
+        raise ValueError("triggers.circuit_half_open_after_minutes must be >= 0")
     retrieval = RetrievalConfig(**raw.get("retrieval", {}))
     if retrieval.scope_boost < 1.0:
         raise ValueError("retrieval.scope_boost must be >= 1.0")

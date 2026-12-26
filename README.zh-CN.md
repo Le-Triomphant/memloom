@@ -11,7 +11,8 @@
 - **双向量表与指纹隔离**：通过 `EmbeddingFingerprint` 严格隔离在线主表与本地 CPU 兜底副表，换模型不混空间；检索支持三级优雅退化：`hybrid_primary -> hybrid_offline_fallback -> fts_fallback`。
 - **`local_only` 本地隐私硬分流**：标记 `local_only=True` 的记忆与 `mode="local"` 的查询仅走本地 CPU 副表与 `FTS5`，不触达云端嵌入或睡眠整合 API。
 - **Markdown/JSONL 真源与可重建 SQLite 索引**：全部权威数据存放在 `vault/`（支持可选 Git 自动提交）。`cache/memory.db` 可随时删除并通过 `memloom rebuild` 确定性重建。
-- **跨进程有序锁与安全护栏**：四级可重入跨进程锁（`tick -> maintenance -> vault -> db`，兼容 Windows `msvcrt` 与 POSIX `fcntl`）；写入前密钥检测与脱敏；检索显式区分 `untrusted_memory` 与 `procedural_rule`；睡眠整合使用严格 JSON Schema 校验；高风险变更强制进入 `review_queue` 等待人工审批。
+- **跨进程有序锁与安全护栏**：四级可重入跨进程锁（`tick -> maintenance -> vault -> db`，兼容 Windows `msvcrt` 与 POSIX `fcntl`）；写入前密钥检测与脱敏；检索显式区分 `untrusted_memory` 与 `procedural_rule`；睡眠整合使用严格 JSON Schema 校验，遇上游超时/HTTP 524/5xx 或字段校验失败时支持有界自适应缩批与结构化故障诊断（并严守模糊超时单次不重试的防重复计费护栏）；高风险变更强制进入 `review_queue` 等待人工审批。
+- **本地回环 Web 控制台（`memloom web`）**：零新增第三方依赖的纯标准库本地 Web 控制台，复用 `agent_memory.config_wizard` 提供可视化配置中心（预设、只写不回显的 `.env` 密钥管理、`dry-run` 预览与连通性探测）、记忆浏览器（`hybrid` / `local` / `fts`、`scope`/归档/过期筛选、`local_only` 与 `procedural_rule` 标识、详情查看及 `pin`/`unpin`/`archive`/`unarchive` 生命周期操作）、`review_queue` 审批与 `status`/`doctor`/熔断器诊断面板。强制仅允许回环地址绑定，并对写接口实施 `Host`/`Origin` 白名单与启动期随机 Session Token 防护。
 - **Schema 演化**：支持版本化数据库迁移、savepoint 回滚与启动兼容性检查（`memloom init` / `memloom doctor`）。
 - **冷区软归档与长期免维护**：基于时间与命中率的冷区软归档（`pin` / `unpin` / `archive` / `unarchive` / `archive-cold`）、孤儿向量表安全回收（`gc-vectors`）、死信队列重试（`requeue-dead-letters`）以及电源感知低频维护（`maintain`：含 `git gc`、WAL checkpoint 与带磁盘余量护栏的 `VACUUM`）。
 - **作用域与有效期**：支持项目/工作区 `scope` 过滤、精确匹配加权与严格隔离（`--strict-scope`），以及时间有效期过滤（`--include-expired` / `--as-of`）。
@@ -23,7 +24,7 @@
 
 ```mermaid
 flowchart LR
-    A["MCP 客户端 / CLI"] --> B["memloom (MCP stdio / CLI)"]
+    A["MCP 客户端 / CLI / 本地 Web 控制台"] --> B["memloom (MCP stdio / CLI / 回环 Web)"]
     B --> C["安全护栏 (redact / block)"]
     C --> D["vault/ (Markdown + JSONL 真源)"]
     D --> E["SQLite 索引 (可重建)"]
@@ -73,7 +74,11 @@ pip install -e ".[dev]"
      --dry-run
    ```
 
-   留空 API Key 也可正常工作（写入会进入云嵌入待补队列，检索自动退化至本地 CPU 副表或 `FTS5`）；如需手工编辑，也可直接复制 `config.example.toml` 与 `.env.example`。底层配置逻辑（`agent_memory.config_wizard`）已与终端 I/O 解耦，后续扩展 Web 配置页时可直接复用同一套预设目录、参数校验、无损写入与连通性探测能力。
+   留空 API Key 也可正常工作（写入会进入云嵌入待补队列，检索自动退化至本地 CPU 副表或 `FTS5`）；如需手工编辑，也可直接复制 `config.example.toml` 与 `.env.example`，或启动本地回环 Web 控制台进行可视化配置、记忆浏览、审批与健康排查（复用同一套 `agent_memory.config_wizard` 预设目录、参数校验、无损写入与连通性探测引擎）：
+
+   ```bash
+   memloom web --host 127.0.0.1 --port 8765
+   ```
 
 2. 初始化目录、本地 Git 仓库与 SQLite 表结构：
 
@@ -101,6 +106,7 @@ pip install -e ".[dev]"
 | 命令 | 说明 |
 | --- | --- |
 | `memloom configure`（`setup`） | 交互式或 `--non-interactive` 快捷配置接口与密钥（支持 `--show`、`--dry-run`、`--test`、`--json`） |
+| `memloom web` | 启动本地回环 Web 控制台（`--host 127.0.0.1`、`--port 8765`、`--no-browser`），可视化管理配置、记忆、审批与健康状态 |
 | `memloom init` | 初始化 `vault/` 目录、本地 Git 仓库与 SQLite Schema |
 | `memloom write` | 写入记忆（`--layer`、`--title`、`--tags`、`--local-only`、`--pinned`、`--scope`、`--no-embed`） |
 | `memloom search` | 检索记忆（`--mode hybrid\|local\|fts`、`--top-k`、`--budget`、`--scope`、`--strict-scope`、`--include-archived`、`--include-expired`、`--as-of`） |

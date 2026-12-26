@@ -13,7 +13,7 @@ try:
 except ImportError:  # OpenAI wraps transport errors, and httpx may not be installed in test stubs.
     httpx = None  # type: ignore[assignment]
 
-from openai import APIConnectionError, APITimeoutError, BadRequestError, OpenAI
+from openai import APIConnectionError, APIStatusError, APITimeoutError, BadRequestError, OpenAI
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from agent_memory.config import AppConfig
@@ -95,6 +95,100 @@ class ConsolidationLLMOutput(BaseModel):
     notes: str = ""
 
 
+ConsolidationFailureKind = Literal[
+    "http_524",
+    "timeout",
+    "connection",
+    "http_5xx",
+    "rate_limit",
+    "auth",
+    "bad_request",
+    "validation",
+    "json_parse",
+    "unknown",
+]
+
+
+def compute_shrunk_batch_limit(
+    current_limit: int,
+    *,
+    min_batch_limit: int = 1,
+    shrink_factor: float = 0.5,
+) -> int:
+    """Compute a strictly smaller bounded batch size down to min_batch_limit."""
+    floor = max(1, int(min_batch_limit))
+    cur = max(floor, int(current_limit))
+    if cur <= floor:
+        return floor
+    factor = shrink_factor if 0.0 < shrink_factor < 1.0 else 0.5
+    candidate = int(cur * factor)
+    return max(floor, min(cur - 1, candidate))
+
+
+def _summarize_validation_errors(
+    exc: ValidationError,
+    *,
+    max_items: int = 8,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract compact, secret-free field paths and error entries from a Pydantic ValidationError."""
+    missing_fields: list[str] = []
+    details: list[dict[str, Any]] = []
+    for err in exc.errors()[:max_items]:
+        loc = ".".join(str(part) for part in err.get("loc", ())) or "<root>"
+        err_type = str(err.get("type", "validation_error"))
+        msg = scan_and_guard(str(err.get("msg", "")), mode="redact").sanitized_text[:200]
+        details.append({"loc": loc, "type": err_type, "msg": msg})
+        if err_type == "missing" or "missing" in err_type:
+            missing_fields.append(loc)
+    return missing_fields, details
+
+
+class ConsolidationCallError(RuntimeError):
+    """Structured consolidation call/validation failure preserving anti-double-billing diagnostics."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failure_kind: ConsolidationFailureKind,
+        http_status: int | None = None,
+        attempts: int = 1,
+        retried: bool = False,
+        batch_size: int | None = None,
+        recommended_next_batch_limit: int | None = None,
+        should_shrink_batch: bool = False,
+        missing_fields: list[str] | None = None,
+        validation_errors: list[dict[str, Any]] | None = None,
+        provider_message: str = "",
+    ) -> None:
+        safe_message = scan_and_guard(message, mode="redact").sanitized_text
+        super().__init__(safe_message)
+        self.failure_kind: ConsolidationFailureKind = failure_kind
+        self.http_status = http_status
+        self.attempts = max(1, int(attempts))
+        self.retried = bool(retried)
+        self.batch_size = batch_size
+        self.recommended_next_batch_limit = recommended_next_batch_limit
+        self.should_shrink_batch = bool(should_shrink_batch)
+        self.missing_fields: list[str] = list(missing_fields or [])
+        self.validation_errors: list[dict[str, Any]] = list(validation_errors or [])
+        self.provider_message = scan_and_guard(provider_message, mode="redact").sanitized_text[:400]
+
+    def to_diagnostic_dict(self) -> dict[str, Any]:
+        return {
+            "failure_kind": self.failure_kind,
+            "http_status": self.http_status,
+            "attempts": self.attempts,
+            "retried": self.retried,
+            "batch_size": self.batch_size,
+            "recommended_next_batch_limit": self.recommended_next_batch_limit,
+            "should_shrink_batch": self.should_shrink_batch,
+            "missing_fields": list(self.missing_fields),
+            "validation_errors": list(self.validation_errors),
+            "provider_message": self.provider_message,
+        }
+
+
 @dataclass
 class ConsolidationReport:
     run_id: str
@@ -107,6 +201,10 @@ class ConsolidationReport:
     dry_run: bool = False
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
+    effective_batch_limit: int = 0
+    failure_kind: str | None = None
+    http_status: int | None = None
+    diagnostic: dict[str, Any] = field(default_factory=dict)
 
 
 def _load_json_schema() -> dict[str, Any]:
@@ -131,7 +229,12 @@ def _build_prompt(
         "5. Never include API keys, passwords, cookies, or secrets in any output.\n"
         "6. Preserve the exact `scope` of cited `source_ids` (never invent or cross-assign a different project scope); "
         "set optional `valid_from`/`valid_to` only when the text states explicit effective or expiration dates.\n"
-        "7. Output strictly valid JSON matching the provided schema."
+        "7. Output strictly valid JSON matching the provided schema with NO extra keys and NO omitted required fields:\n"
+        "   - Top-level keys ONLY: `facts`, `review_proposals`, `notes`.\n"
+        "   - Every item in `facts` MUST include non-empty `topic_slug`, `title`, `claim`, `l0_summary`, "
+        "non-empty `source_ids` array, and numeric `confidence` in [0.0, 1.0].\n"
+        "   - Every item in `review_proposals` MUST include valid `action_type` and non-empty `reason`.\n"
+        "   - Keep wording concise so the complete JSON response finishes cleanly without truncation."
     )
     user_payload = {
         "pending_events": [ev for _, ev in pending_events],
@@ -141,19 +244,53 @@ def _build_prompt(
     return system_prompt, json.dumps(user_payload, ensure_ascii=False, indent=2)
 
 
+def _extract_http_status(exc: BaseException) -> int | None:
+    raw = getattr(exc, "status_code", None)
+    if isinstance(raw, int):
+        return raw
+    resp = getattr(exc, "response", None)
+    resp_code = getattr(resp, "status_code", None)
+    if isinstance(resp_code, int):
+        return resp_code
+    return None
+
+
+def _recommended_batch_on_shrink(
+    cfg: AppConfig,
+    batch_size: int | None,
+) -> int | None:
+    if not cfg.consolidator.adaptive_batch_shrink:
+        return None
+    cur = batch_size if batch_size is not None and batch_size > 0 else cfg.consolidator.batch_limit
+    if cur <= cfg.consolidator.min_batch_limit:
+        return cfg.consolidator.min_batch_limit
+    return compute_shrunk_batch_limit(
+        cur,
+        min_batch_limit=cfg.consolidator.min_batch_limit,
+        shrink_factor=cfg.consolidator.batch_shrink_factor,
+    )
+
+
 def _call_consolidator_llm(
     cfg: AppConfig,
     system_prompt: str,
     user_prompt: str,
     *,
     client: OpenAI | None = None,
+    batch_size: int | None = None,
 ) -> ConsolidationLLMOutput:
     schema_wrapper = _load_json_schema()
     if client is None:
         api_key = cfg.consolidator.get_api_key()
         if not api_key:
-            raise RuntimeError(
-                f"Missing consolidation API key in env var '{cfg.consolidator.api_key_env}'"
+            raise ConsolidationCallError(
+                f"Missing consolidation API key in env var '{cfg.consolidator.api_key_env}'",
+                failure_kind="auth",
+                attempts=1,
+                retried=False,
+                batch_size=batch_size,
+                should_shrink_batch=False,
+                provider_message=f"Missing env var {cfg.consolidator.api_key_env}",
             )
         client = OpenAI(
             api_key=api_key,
@@ -167,16 +304,20 @@ def _call_consolidator_llm(
         {"type": "json_schema", "json_schema": schema_wrapper},
         {"type": "json_object"},
     ]
+    repair_feedback: str | None = None
 
     for attempt in range(cfg.consolidator.max_retries + 1):
         fmt = response_formats[min(attempt, len(response_formats) - 1)]
+        messages: list[dict[str, str]] = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt},
+        ]
+        if repair_feedback:
+            messages.append({"role": "user", "content": repair_feedback})
         try:
             resp = client.chat.completions.create(
                 model=cfg.consolidator.model_id,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
+                messages=messages,  # type: ignore[arg-type]
                 temperature=0.1,
                 response_format=fmt,  # type: ignore[arg-type]
             )
@@ -187,29 +328,186 @@ def _call_consolidator_llm(
             return ConsolidationLLMOutput.model_validate_json(cleaned)
         except Exception as exc:
             last_exc = exc
-            transport_types: tuple[type[BaseException], ...] = (
+            attempts_done = attempt + 1
+            safe_exc_text = scan_and_guard(str(exc), mode="redact").sanitized_text
+            timeout_types: tuple[type[BaseException], ...] = (
                 APITimeoutError,
-                APIConnectionError,
                 TimeoutError,
             )
+            connection_types: tuple[type[BaseException], ...] = (APIConnectionError,)
             if httpx is not None:
-                transport_types += (httpx.TimeoutException, httpx.TransportError)
-            if isinstance(exc, transport_types):
-                raise RuntimeError(
-                    "Consolidation request failed with a timeout or connection error. "
+                timeout_types += (httpx.TimeoutException,)
+                connection_types += (httpx.TransportError,)
+
+            if isinstance(exc, timeout_types):
+                raise ConsolidationCallError(
+                    "Consolidation request failed with a timeout error. "
                     "It was not retried because the provider may already have processed and billed it. "
-                    f"Cause: {type(exc).__name__}: {exc}"
+                    f"Cause: {type(exc).__name__}: {safe_exc_text}",
+                    failure_kind="timeout",
+                    attempts=attempts_done,
+                    retried=attempt > 0,
+                    batch_size=batch_size,
+                    recommended_next_batch_limit=_recommended_batch_on_shrink(cfg, batch_size),
+                    should_shrink_batch=True,
+                    provider_message=f"{type(exc).__name__}: {safe_exc_text}",
                 ) from exc
+
+            if isinstance(exc, connection_types):
+                raise ConsolidationCallError(
+                    "Consolidation request failed with a connection error. "
+                    "It was not retried because the provider may already have processed and billed it. "
+                    f"Cause: {type(exc).__name__}: {safe_exc_text}",
+                    failure_kind="connection",
+                    attempts=attempts_done,
+                    retried=attempt > 0,
+                    batch_size=batch_size,
+                    recommended_next_batch_limit=_recommended_batch_on_shrink(cfg, batch_size),
+                    should_shrink_batch=True,
+                    provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+                ) from exc
+
+            # Check non-BadRequest HTTP status codes (e.g. HTTP 524 proxy timeout, 5xx, 429, 401/403).
+            http_status = _extract_http_status(exc)
+            if not isinstance(exc, BadRequestError) and (
+                isinstance(exc, APIStatusError) or http_status is not None
+            ):
+                if http_status == 524:
+                    raise ConsolidationCallError(
+                        "Consolidation request failed with upstream HTTP 524 proxy read timeout. "
+                        "It was not retried because the provider may already have processed and billed it. "
+                        f"Cause: {type(exc).__name__}: {safe_exc_text}",
+                        failure_kind="http_524",
+                        http_status=524,
+                        attempts=attempts_done,
+                        retried=attempt > 0,
+                        batch_size=batch_size,
+                        recommended_next_batch_limit=_recommended_batch_on_shrink(cfg, batch_size),
+                        should_shrink_batch=True,
+                        provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+                    ) from exc
+                if http_status in {408, 504}:
+                    raise ConsolidationCallError(
+                        f"Consolidation request failed with HTTP {http_status} timeout. "
+                        "It was not retried because the provider may already have processed and billed it. "
+                        f"Cause: {type(exc).__name__}: {safe_exc_text}",
+                        failure_kind="timeout",
+                        http_status=http_status,
+                        attempts=attempts_done,
+                        retried=attempt > 0,
+                        batch_size=batch_size,
+                        recommended_next_batch_limit=_recommended_batch_on_shrink(cfg, batch_size),
+                        should_shrink_batch=True,
+                        provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+                    ) from exc
+                if http_status is not None and 500 <= http_status < 600:
+                    raise ConsolidationCallError(
+                        f"Consolidation request failed with upstream HTTP {http_status}. "
+                        "It was not retried because the provider may already have processed and billed it. "
+                        f"Cause: {type(exc).__name__}: {safe_exc_text}",
+                        failure_kind="http_5xx",
+                        http_status=http_status,
+                        attempts=attempts_done,
+                        retried=attempt > 0,
+                        batch_size=batch_size,
+                        recommended_next_batch_limit=_recommended_batch_on_shrink(cfg, batch_size),
+                        should_shrink_batch=True,
+                        provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+                    ) from exc
+                if http_status == 429:
+                    raise ConsolidationCallError(
+                        f"Consolidation request rate-limited (HTTP 429): {safe_exc_text}",
+                        failure_kind="rate_limit",
+                        http_status=429,
+                        attempts=attempts_done,
+                        retried=attempt > 0,
+                        batch_size=batch_size,
+                        should_shrink_batch=False,
+                        provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+                    ) from exc
+                if http_status in {401, 403}:
+                    raise ConsolidationCallError(
+                        f"Consolidation request rejected with authentication error (HTTP {http_status}): {safe_exc_text}",
+                        failure_kind="auth",
+                        http_status=http_status,
+                        attempts=attempts_done,
+                        retried=attempt > 0,
+                        batch_size=batch_size,
+                        should_shrink_batch=False,
+                        provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+                    ) from exc
 
             retryable_format_error = isinstance(
                 exc, (BadRequestError, ValidationError, json.JSONDecodeError)
             )
-            if not retryable_format_error or attempt >= cfg.consolidator.max_retries:
-                raise RuntimeError(
-                    "Consolidation LLM call/validation failed "
-                    f"after {attempt + 1} attempt(s) ({type(exc).__name__}): {exc}"
-                ) from exc
-    raise RuntimeError(f"Consolidation LLM call/validation failed: {last_exc}") from last_exc
+            missing_fields: list[str] = []
+            validation_errors: list[dict[str, Any]] = []
+            failure_kind: ConsolidationFailureKind = "unknown"
+            if isinstance(exc, ValidationError):
+                missing_fields, validation_errors = _summarize_validation_errors(exc)
+                if any(err.get("type") == "json_invalid" for err in validation_errors):
+                    failure_kind = "json_parse"
+                else:
+                    failure_kind = "validation"
+            elif isinstance(exc, json.JSONDecodeError):
+                failure_kind = "json_parse"
+            elif isinstance(exc, BadRequestError):
+                failure_kind = "bad_request"
+
+            if retryable_format_error and attempt < cfg.consolidator.max_retries:
+                if failure_kind == "validation":
+                    issue_summary = "; ".join(
+                        f"{d['loc']}: {d['type']} ({d['msg']})" for d in validation_errors[:5]
+                    )
+                    repair_feedback = (
+                        "Your previous JSON output failed schema validation "
+                        f"({issue_summary}). Return ONLY a valid JSON object with top-level keys "
+                        "`facts`, `review_proposals`, `notes`, ensuring every fact includes "
+                        "`topic_slug`, `title`, `claim`, `l0_summary`, `source_ids`, and `confidence`."
+                    )
+                elif failure_kind == "json_parse":
+                    repair_feedback = (
+                        "Your previous response was truncated or not valid JSON. "
+                        "Return ONLY a concise, complete, valid JSON object with top-level keys "
+                        "`facts`, `review_proposals`, `notes`."
+                    )
+                else:
+                    repair_feedback = (
+                        "Return strictly valid JSON with top-level keys `facts`, `review_proposals`, `notes`."
+                    )
+                continue
+
+            should_shrink = failure_kind in {"validation", "json_parse"}
+            detail_suffix = (
+                f" | missing_fields={missing_fields}"
+                if missing_fields
+                else ""
+            )
+            raise ConsolidationCallError(
+                "Consolidation LLM call/validation failed "
+                f"after {attempts_done} attempt(s) ({type(exc).__name__}): {safe_exc_text}{detail_suffix}",
+                failure_kind=failure_kind,
+                http_status=http_status,
+                attempts=attempts_done,
+                retried=attempt > 0,
+                batch_size=batch_size,
+                recommended_next_batch_limit=(
+                    _recommended_batch_on_shrink(cfg, batch_size) if should_shrink else None
+                ),
+                should_shrink_batch=should_shrink,
+                missing_fields=missing_fields,
+                validation_errors=validation_errors,
+                provider_message=f"{type(exc).__name__}: {safe_exc_text}",
+            ) from exc
+    raise ConsolidationCallError(
+        f"Consolidation LLM call/validation failed: {last_exc}",
+        failure_kind="unknown",
+        attempts=cfg.consolidator.max_retries + 1,
+        retried=cfg.consolidator.max_retries > 0,
+        batch_size=batch_size,
+        should_shrink_batch=False,
+        provider_message=str(last_exc or ""),
+    ) from last_exc
 
 
 def _resolve_fact_scope(
@@ -477,6 +775,7 @@ def run_consolidation(
                 status="noop",
                 items_in=0,
                 dry_run=dry_run,
+                effective_batch_limit=batch_limit,
             )
 
         pending_payload = [
@@ -543,7 +842,16 @@ def run_consolidation(
         sys_p, usr_p = _build_prompt(
             pending_payload, existing_facts_payload, existing_proc_payload
         )
-        llm_out = _call_consolidator_llm(cfg, sys_p, usr_p, client=llm_client)
+        try:
+            llm_out = _call_consolidator_llm(cfg, sys_p, usr_p, client=llm_client)
+        except ConsolidationCallError as exc:
+            if exc.batch_size is None:
+                exc.batch_size = len(raw_events)
+            if exc.should_shrink_batch:
+                exc.recommended_next_batch_limit = _recommended_batch_on_shrink(
+                    cfg, len(raw_events)
+                )
+            raise
 
     # Phase 3: Re-acquire vault_lock, revalidate still-unsettled events, and commit durably.
     with acquire_vault_lock(cfg.paths.locks_dir):
@@ -560,6 +868,7 @@ def run_consolidation(
                 items_in=0,
                 dry_run=dry_run,
                 warnings=["All snapshotted events were already settled concurrently."],
+                effective_batch_limit=batch_limit,
             )
         # Re-filter snapshotted working drafts under lock so any draft flipped to local_only
         # during the unlocked Phase 2 LLM call is neither cited nor cleared.
@@ -611,6 +920,7 @@ def run_consolidation(
                 review_created=len(review_entries),
                 dry_run=True,
                 warnings=warnings,
+                effective_batch_limit=batch_limit,
             )
 
         # Vault-first durable transaction with Git pre/post snapshots.
@@ -755,6 +1065,7 @@ def run_consolidation(
                 working_cleared=working_cleared,
                 dry_run=False,
                 warnings=warnings,
+                effective_batch_limit=batch_limit,
             )
         except Exception as exc:
             failed_run = run_record.model_copy(

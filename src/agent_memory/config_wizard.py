@@ -358,6 +358,8 @@ class ConsolidatorSummary:
     secret_set: bool
     secret_masked: str
     secret_source: SecretSource
+    min_batch_limit: int = 1
+    adaptive_batch_shrink: bool = True
 
 
 @dataclass(frozen=True)
@@ -420,6 +422,9 @@ class ConsolidatorUpdate:
     api_base: str | None = None
     model_id: str | None = None
     timeout_s: float | None = None
+    batch_limit: int | None = None
+    min_batch_limit: int | None = None
+    adaptive_batch_shrink: bool | None = None
     api_key_env: str | None = None
     secret: SecretAction = field(default_factory=SecretAction)
 
@@ -637,6 +642,8 @@ def _build_summary_from_state(
             secret_set=bool(cons_secret),
             secret_masked=mask_secret(cons_secret),
             secret_source=cons_source,
+            min_batch_limit=consolidator.min_batch_limit,
+            adaptive_batch_shrink=consolidator.adaptive_batch_shrink,
         ),
         offline_fallback=OfflineFallbackSummary(
             enabled=fallback.enabled,
@@ -919,6 +926,23 @@ def _validate_and_collect_updates(
                 c_sec["timeout_s"] = validate_positive_float(c.timeout_s, field_name="consolidator.timeout_s")
             except ConfigValidationError as exc:
                 errors.extend(exc.errors)
+        if c.batch_limit is not None:
+            try:
+                c_sec["batch_limit"] = validate_positive_int(c.batch_limit, field_name="consolidator.batch_limit")
+            except ConfigValidationError as exc:
+                errors.extend(exc.errors)
+        if c.min_batch_limit is not None:
+            try:
+                c_sec["min_batch_limit"] = validate_positive_int(
+                    c.min_batch_limit, field_name="consolidator.min_batch_limit"
+                )
+            except ConfigValidationError as exc:
+                errors.extend(exc.errors)
+        if c.adaptive_batch_shrink is not None:
+            if not isinstance(c.adaptive_batch_shrink, bool):
+                errors.append("consolidator.adaptive_batch_shrink must be a boolean")
+            else:
+                c_sec["adaptive_batch_shrink"] = c.adaptive_batch_shrink
         if c.api_key_env is not None:
             try:
                 c_sec["api_key_env"] = validate_env_var_name(c.api_key_env, field_name="consolidator.api_key_env")
@@ -1011,6 +1035,25 @@ def apply_config_update(
     )
     eff_prim_env = str(section_updates["embedder.primary"].get("api_key_env", old_prim_env))
     eff_cons_env = str(section_updates["consolidator"].get("api_key_env", old_cons_env))
+
+    old_cons_sec = _lookup_nested(old_toml_dict, "consolidator")
+    eff_batch_limit = int(
+        section_updates["consolidator"].get(
+            "batch_limit", old_cons_sec.get("batch_limit", default_cons.batch_limit)
+        )
+    )
+    eff_min_batch_limit = int(
+        section_updates["consolidator"].get(
+            "min_batch_limit", old_cons_sec.get("min_batch_limit", default_cons.min_batch_limit)
+        )
+    )
+    if eff_min_batch_limit > eff_batch_limit:
+        raise ConfigValidationError(
+            [
+                f"consolidator.min_batch_limit ({eff_min_batch_limit}) must be <= "
+                f"consolidator.batch_limit ({eff_batch_limit})"
+            ]
+        )
 
     secret_actions: dict[str, SecretAction] = {}
     conflict_errors: list[str] = []
